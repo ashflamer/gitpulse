@@ -68,6 +68,8 @@ gitpulse . --format html -o report.html         # shareable dashboard
 gitpulse . --format json | jq '.summary'        # pipe into anything
 gitpulse . --fail-under 2                       # CI gate on bus factor
 gitpulse . --all-files                          # include deleted files
+gitpulse . --ignore "assets/**"                 # plus your own exclusions
+gitpulse . --include-generated                   # see the raw, unfiltered numbers
 ```
 
 | Flag | Description |
@@ -79,6 +81,9 @@ gitpulse . --all-files                          # include deleted files
 | `-o, --output` | Write to a file |
 | `--fail-under N` | Exit `1` when bus factor `< N` |
 | `--all-files` | Don't filter to files that still exist |
+| `--ignore GLOB` | Ignore paths matching GLOB for risk metrics (repeatable, `!pattern` un-ignores) |
+| `--include-generated` | Don't apply the built-in generated-file ignores |
+| `--no-mailmap` | Don't canonicalise author identities via `.mailmap` |
 
 ## The metrics
 
@@ -94,6 +99,39 @@ Authors are ranked by lines of churn contributed. We walk down that list accumul
 | 2 | AT RISK |
 | 3–4 | OK |
 | 5+ | HEALTHY |
+
+**Sample size is printed next to the label.** Below 20 commits gitpulse reports
+`LOW SAMPLE` instead of CRITICAL/AT RISK, and the raw bus factor (including
+generated files) is shown alongside the filtered figure whenever they differ -
+a churn figure dominated by generated code would otherwise masquerade as risk.
+
+### Generated files are excluded by default
+
+Generated code is churn nobody reviews - it swamps the hotspot table without
+saying anything about risk. Out of the box gitpulse ignores lockfiles,
+minified assets, sourcemaps, snapshots, protobuf/flatbuffer outputs and
+conventional `generated/`, `gen/`, `vendor/`, `dist/`, `build/`, `coverage/`
+trees. The report always shows both views, and the exclusion is quantified:
+
+```console
+  generated files excluded: 1 files, 19 lines of churn (50%)
+  worst offenders: gen/geometry.json
+```
+
+`HOTSPOTS` and bus factor use the filtered set; `RAW HOTSPOTS` compares
+against the full history. Tune with:
+
+* `.gitpulseignore` in the repo root — one glob per line, `#` comments,
+  `!pattern` to un-ignore (gitignore-ish, later rules win);
+* `--ignore "assets/**"` — repeatable CLI exclusions;
+* `--include-generated` — turn the built-ins off (your `.gitpulseignore`
+  and `--ignore` still apply).
+
+### Author identity
+
+Author names and emails are canonicalised through the repo's `.mailmap`
+before any metric runs, so `Alice <alice@home.com>` and `alice <alice@work.com>`
+count as one person. `--no-mailmap` disables it.
 
 ### Hotspots
 
@@ -134,6 +172,7 @@ Or publish the report to the Actions summary tab — see [`.github/workflows/ci.
 
 - **No `GitPython`, no `pygit2`.** One `git log --numstat` subprocess with a `\x1e`/`\x1f`-delimited format string that commit messages can't break.
 - **Renames are followed.** `src/{old => new}/f.py` resolves to the new path, so history isn't fragmented at rename boundaries.
+- **Identities are canonicalised via `.mailmap`** using git's own machinery (`%aN`/`%aE` in the log format).
 - **Binary files are skipped** (git reports `-` instead of line counts).
 - **Deleted files are filtered** against `git ls-files` by default — no point flagging a hotspot that no longer exists.
 - **HTML output is escaped** — a branch named `<script>` can't inject into your report (there's a test for exactly this).
@@ -142,7 +181,7 @@ Or publish the report to the Actions summary tab — see [`.github/workflows/ci.
 
 ```bash
 pip install -e ".[dev]"
-pytest -q          # 30 tests, including a real git repo built in a fixture
+pytest -q          # 39 tests, including a real git repo built in a fixture
 ruff check .
 ```
 

@@ -10,7 +10,9 @@ from pathlib import Path
 # Unlikely to appear in a commit message.
 RECORD_SEP = "\x1e"
 FIELD_SEP = "\x1f"
-LOG_FORMAT = FIELD_SEP.join(["%H", "%an", "%ae", "%at", "%s"])
+# %aN/%aE are the mailmap-mapped variants of the author name/email.
+RAW_LOG_FORMAT = FIELD_SEP.join(["%H", "%an", "%ae", "%at", "%s"])
+MAILMAP_LOG_FORMAT = FIELD_SEP.join(["%H", "%aN", "%aE", "%at", "%s"])
 
 
 class NotARepository(RuntimeError):
@@ -119,15 +121,22 @@ def _resolve_rename(path: str) -> str:
     return new.strip() or path
 
 
-def read_history(repo: Path, *, since: str | None = None, max_commits: int | None = None) -> list[Commit]:
-    """Load commit history with per-file line statistics."""
+def read_history(repo: Path, *, since: str | None = None, max_commits: int | None = None,
+                  use_mailmap: bool = True) -> list[Commit]:
+    """Load commit history with per-file line statistics.
+
+    `use_mailmap` canonicalises author identities through the repo's
+    .mailmap (or git's mailmap files), so "Alice <alice@a.com>" and
+    "A. Example <alice@work.com>" count as one person.
+    """
     args = [
         "log",
-        f"--pretty=format:{RECORD_SEP}{LOG_FORMAT}",
+        f"--pretty=format:{RECORD_SEP}{MAILMAP_LOG_FORMAT if use_mailmap else RAW_LOG_FORMAT}",
         "--numstat",
         "--find-renames",
         "--no-color",
     ]
+
     if since:
         args.append(f"--since={since}")
     if max_commits:

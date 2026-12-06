@@ -8,8 +8,38 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 
 from gitpulse.history import Commit
+from gitpulse.ignores import IgnoreSet
 
 SECONDS_PER_DAY = 86_400
+
+
+def _filtered_commits(commits: list[Commit], skip: IgnoreSet) -> list[Commit]:
+    """Copies of commits with ignored files removed; pure-ignored commits vanish."""
+    out: list[Commit] = []
+    for commit in commits:
+        files = [f for f in commit.files if not skip.ignored(f.path)]
+        if commit.is_merge or files:
+            out.append(Commit(
+                sha=commit.sha, author=commit.author, email=commit.email,
+                timestamp=commit.timestamp, subject=commit.subject, files=files,
+            ))
+    return out
+
+
+def exclusion_stats(commits: list[Commit], skip: IgnoreSet) -> tuple[int, int, list[str]]:
+    """Distinct ignored files, their total churn, and the worst offenders."""
+    files: set[str] = set()
+    churn = 0
+    by_file: Counter[str] = Counter()
+    for commit in commits:
+        if commit.is_merge:
+            continue
+        for change in commit.files:
+            if skip.ignored(change.path):
+                files.add(change.path)
+                churn += change.churn
+                by_file[change.path] += change.churn
+    return len(files), churn, [p for p, _ in by_file.most_common(5)]
 
 
 @dataclass(slots=True)
@@ -40,6 +70,13 @@ class Analysis:
     author_churn: Counter = field(default_factory=Counter)
     activity_by_month: dict[str, int] = field(default_factory=dict)
     activity_by_weekday: dict[str, int] = field(default_factory=dict)
+    # Raw (unfiltered) variants for comparison, plus what was excluded.
+    hotspots_raw: list[FileRisk] = field(default_factory=list)
+    bus_factor_raw: int = 0
+    generated_excluded_files: int = 0
+    generated_excluded_churn: int = 0
+    generated_excluded_paths: list[str] = field(default_factory=list)
+    ignored_patterns: list[str] = field(default_factory=list)
 
     @property
     def total_commits(self) -> int:
@@ -203,8 +240,15 @@ def analyse(
     branch: str = "main",
     tracked: set[str] | None = None,
     limit: int = 15,
+    ignore: IgnoreSet | None = None,
 ) -> Analysis:
-    """Run every metric over a commit list."""
+    """Run every metric over a commit list.
+
+    When `ignore` is set, hotspots / silos / bus factor are computed over
+    source files only, and the raw figures are kept on the Analysis so both
+    can be shown. Repo totals (commit counts, author list) always describe
+    the whole history.
+    """
     author_commits: Counter[str] = Counter()
     author_churn: Counter[str] = Counter()
     for commit in commits:
@@ -213,15 +257,35 @@ def analyse(
         author_commits[commit.author] += 1
         author_churn[commit.author] += commit.churn
 
+    if ignore is not None and ignore.rules:
+        filtered = _filtered_commits(commits, ignore)
+        raw_hotspots = hotspots(commits, limit=limit, tracked=tracked)
+        raw_bus = bus_factor(commits)
+        excluded_files, excluded_churn, excluded_paths = exclusion_stats(commits, ignore)
+        target = filtered
+    else:
+        target = commits
+        raw_hotspots = None
+        raw_bus = None
+        excluded_files = excluded_churn = 0
+        excluded_paths = []
+
+    hotspot_list = hotspots(target, limit=limit, tracked=tracked)
     return Analysis(
         repo=repo,
         branch=branch,
         commits=commits,
-        hotspots=hotspots(commits, limit=limit, tracked=tracked),
-        silos=knowledge_silos(commits, tracked=tracked, limit=limit),
-        bus_factor=bus_factor(commits),
+        hotspots=hotspot_list,
+        silos=knowledge_silos(target, tracked=tracked, limit=limit),
+        bus_factor=bus_factor(target),
         author_commits=author_commits,
         author_churn=author_churn,
         activity_by_month=activity_by_month(commits),
         activity_by_weekday=activity_by_weekday(commits),
+        hotspots_raw=raw_hotspots if raw_hotspots is not None else hotspot_list,
+        bus_factor_raw=raw_bus if raw_bus is not None else bus_factor(target),
+        generated_excluded_files=excluded_files,
+        generated_excluded_churn=excluded_churn,
+        generated_excluded_paths=excluded_paths,
+        ignored_patterns=[p for _n, p, _m in (ignore.rules if ignore else [])],
     )

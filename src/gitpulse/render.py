@@ -31,7 +31,14 @@ def bar(value: int, peak: int, width: int = 24) -> str:
     return "█" * filled + "·" * (width - filled)
 
 
-def risk_label(bus: int) -> tuple[str, str]:
+def risk_label(bus: int, total_commits: int | None = None) -> tuple[str, str]:
+    """Label a bus factor, qualified by how much history it rests on.
+
+    With very few commits the label is provisional - one busy week can move it,
+    so small samples say LOW SAMPLE instead of pretending to certainty.
+    """
+    if total_commits is not None and total_commits < 20:
+        return "LOW SAMPLE", DIM
     if bus <= 1:
         return "CRITICAL", RED
     if bus == 2:
@@ -39,6 +46,10 @@ def risk_label(bus: int) -> tuple[str, str]:
     if bus <= 4:
         return "OK", CYAN
     return "HEALTHY", GREEN
+
+
+def sample_note(total_commits: int, total_authors: int) -> str:
+    return f"sample: {total_commits} commits by {total_authors} author(s); 50% of churn = the bus-factor bar"
 
 
 def render_text(a: Analysis, *, color: bool = True) -> str:
@@ -58,9 +69,22 @@ def render_text(a: Analysis, *, color: bool = True) -> str:
           f"{a.commits_per_week}/week", DIM))
     add("")
 
-    label, colour = risk_label(a.bus_factor)
+    if a.generated_excluded_files:
+        total_churn = sum(fc.churn for commit in a.commits for fc in commit.files) or 1
+        pct = a.generated_excluded_churn * 100 / total_churn
+        add(c(f"  generated files excluded: {a.generated_excluded_files} files, "
+              f"{a.generated_excluded_churn} lines of churn ({pct:.0f}%)", DIM))
+        add(c(f"  worst offenders: {', '.join(a.generated_excluded_paths[:3])}", DIM))
+        add("")
+
+    label, colour = risk_label(a.bus_factor, a.total_commits)
     add(f"{c('BUS FACTOR', BOLD)}  {c(str(a.bus_factor), colour)}  {c(label, colour)}")
-    add(c(f"  {a.bus_factor} person(s) account for 50% of all code churn.", DIM))
+    raw_suffix = (f" (raw, including generated files: {a.bus_factor_raw})"
+                  if a.bus_factor_raw != a.bus_factor else "")
+    add(c(f"  {a.bus_factor} person(s) account for 50% of code churn{raw_suffix}.", DIM))
+    add(c(f"  {sample_note(a.total_commits, a.total_authors)}", DIM))
+    if a.total_commits < 20:
+        add(c("  fewer than 20 commits - the label above is provisional, not a verdict", DIM))
     add("")
 
     if a.activity_by_month:
@@ -80,13 +104,24 @@ def render_text(a: Analysis, *, color: bool = True) -> str:
         add("")
 
     if a.hotspots:
-        add(c("HOTSPOTS", BOLD) + c("  changed often, changed recently", DIM))
+        note = "  changed often, changed recently"
+        if a.generated_excluded_files:
+            note += f" (generated excluded: {a.generated_excluded_files} files)"
+        add(c("HOTSPOTS", BOLD) + c(note, DIM))
         add(c(f"  {'file':<44} {'commits':>7} {'churn':>7} {'authors':>7} {'last':>8}", DIM))
         for risk in a.hotspots[:10]:
             path = risk.path if len(risk.path) <= 44 else "…" + risk.path[-43:]
             flag = c(" ⚠", YELLOW) if risk.authors == 1 else ""
             add(f"  {path:<44} {risk.commits:>7} {risk.churn:>7} "
                 f"{risk.authors:>7} {risk.last_touched_days:>7.0f}d{flag}")
+        add("")
+
+    if a.generated_excluded_files and a.hotspots_raw:
+        add(c("RAW HOTSPOTS", BOLD) + c("  including generated files (for comparison)", DIM))
+        add(c(f"  {'file':<44} {'commits':>7} {'churn':>7}", DIM))
+        for risk in a.hotspots_raw[:5]:
+            path = risk.path if len(risk.path) <= 44 else "…" + risk.path[-43:]
+            add(f"  {path:<44} {risk.commits:>7} {risk.churn:>7}")
         add("")
 
     if a.silos:
@@ -115,7 +150,9 @@ def to_dict(a: Analysis) -> dict:
             "commits": a.total_commits,
             "authors": a.total_authors,
             "bus_factor": a.bus_factor,
-            "risk": risk_label(a.bus_factor)[0],
+            "bus_factor_raw": a.bus_factor_raw,
+            "low_sample": a.total_commits < 20,
+            "risk": risk_label(a.bus_factor, a.total_commits)[0],
             "first_commit": a.first_commit.isoformat() if a.first_commit else None,
             "last_commit": a.last_commit.isoformat() if a.last_commit else None,
             "age_days": round(a.age_days, 1),
@@ -133,6 +170,20 @@ def to_dict(a: Analysis) -> dict:
             }
             for r in a.hotspots
         ],
+        "hotspots_raw": [
+            {
+                "path": r.path, "commits": r.commits, "churn": r.churn,
+                "authors": r.authors, "last_touched_days": r.last_touched_days,
+                "score": r.score, "primary_author_share": r.primary_author_share,
+            }
+            for r in a.hotspots_raw
+        ],
+        "generated": {
+            "excluded_files": a.generated_excluded_files,
+            "excluded_churn": a.generated_excluded_churn,
+            "excluded_paths": a.generated_excluded_paths,
+            "ignored_patterns": a.ignored_patterns,
+        },
         "knowledge_silos": [{"path": p, "author": au} for p, au in a.silos],
         "activity_by_month": a.activity_by_month,
         "activity_by_weekday": a.activity_by_weekday,
@@ -146,8 +197,14 @@ def render_json(a: Analysis) -> str:
 def render_html(a: Analysis) -> str:
     """A single self-contained HTML file - no CDN, no build step."""
     e = html.escape
-    label, _ = risk_label(a.bus_factor)
-    risk_class = {"CRITICAL": "crit", "AT RISK": "warn", "OK": "ok", "HEALTHY": "good"}[label]
+    label, _ = risk_label(a.bus_factor, a.total_commits)
+    raw_note = (f"raw incl. generated files: {a.bus_factor_raw}. "
+                if a.bus_factor_raw != a.bus_factor else "")
+    sample_note = f"{a.total_commits:,} commits · {a.total_authors} authors"
+    exclusion_note = (f" · excluded {a.generated_excluded_files} generated files "
+                      f"({a.generated_excluded_churn:,} lines)" if a.generated_excluded_files else "")
+    risk_class = {"CRITICAL": "crit", "AT RISK": "warn", "OK": "ok", "HEALTHY": "good",
+                  "LOW SAMPLE": "ok"}[label]
 
     months = list(a.activity_by_month.items())[-24:]
     peak_month = max((v for _, v in months), default=1) or 1
@@ -238,7 +295,7 @@ def render_html(a: Analysis) -> str:
 </head>
 <body><div class="wrap">
   <h1>{e(a.repo)}</h1>
-  <div class="sub">branch <strong>{e(a.branch)}</strong> · {span}</div>
+  <div class="sub">branch <strong>{e(a.branch)}</strong> · {span} · {sample_note}{exclusion_note}</div>
 
   <div class="cards">
     <div class="card {risk_class}"><div class="k">Bus factor</div><div class="v">{a.bus_factor}</div>
@@ -267,6 +324,8 @@ def render_html(a: Analysis) -> str:
   <h2>Knowledge silos</h2>
   <table><thead><tr><th>File</th><th>Sole author</th></tr></thead><tbody>{silo_rows}</tbody></table>
 
+  <div class="sub" style="margin-top:1.5rem">{raw_note}Hotspots and bus factor exclude generated/ignored files; repo totals describe the full history.
+  {sample_note}.</div>
   <footer>Generated by <a href="https://github.com/ashflamer/gitpulse">gitpulse</a>
     on {datetime.now(tz=timezone.utc):%d %b %Y %H:%M} UTC. Hotspot score = time-decayed churn ×
     log(commits) × single-author penalty.</footer>
